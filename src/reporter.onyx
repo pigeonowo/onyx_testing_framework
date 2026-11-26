@@ -1,0 +1,251 @@
+package test
+
+use core {package, printf}
+
+Report_Format :: enum {
+    Pretty;
+    Tap;
+    Json;
+}
+
+Test_Status :: enum {
+    Passed;
+    Failed;
+    Skipped;
+}
+
+Test_Result :: struct {
+    name: str;
+    status: Test_Status;
+    skip_reason: str;
+    duration_ns: i64;
+    failures: [..] Failure;
+    subtests: [..] Subtest_Result;
+    leaked_bytes: u64;
+    leaked_allocs: i32;
+}
+
+Run_Summary :: struct {
+    total: i32;
+    passed: i32;
+    failed: i32;
+    skipped: i32;
+    duration_ns: i64;
+    results: [..] Test_Result;
+}
+
+#package
+report_results :: (summary: &Run_Summary, opts: &Run_Options) {
+    switch opts.format {
+        case .Pretty do report_pretty(summary, opts);
+        case .Tap    do report_tap(summary);
+        case .Json   do report_json(summary);
+    }
+}
+
+#local
+ANSI_RESET  :: "\x1b[0m"
+#local
+ANSI_GREEN  :: "\x1b[32m"
+#local
+ANSI_RED    :: "\x1b[31m"
+#local
+ANSI_YELLOW :: "\x1b[33m"
+#local
+ANSI_DIM    :: "\x1b[2m"
+
+#local
+format_duration :: (ns: i64) -> str {
+    if ns < 1000 {
+        return core.tprintf("{}ns", ns);
+    } elseif ns < 1_000_000 {
+        us := cast(f64) ns / 1000.0;
+        return core.tprintf("{.2}us", us);
+    } elseif ns < 1_000_000_000 {
+        ms := cast(f64) ns / 1_000_000.0;
+        return core.tprintf("{.2}ms", ms);
+    } else {
+        s := cast(f64) ns / 1_000_000_000.0;
+        return core.tprintf("{.2}s", s);
+    }
+}
+
+#local
+report_pretty :: (summary: &Run_Summary, opts: &Run_Options) {
+    c_reset  := "" if opts.no_color else ANSI_RESET;
+    c_green  := "" if opts.no_color else ANSI_GREEN;
+    c_red    := "" if opts.no_color else ANSI_RED;
+    c_yellow := "" if opts.no_color else ANSI_YELLOW;
+    c_dim    := "" if opts.no_color else ANSI_DIM;
+
+    printf("Running {} test(s)...\n\n", summary.total);
+
+    for &res in summary.results {
+        dur := format_duration(res.duration_ns);
+
+        switch res.status {
+            case .Passed {
+                printf("  {}PASS{}  {} {}({}){}\n", c_green, c_reset, res.name, c_dim, dur, c_reset);
+                if opts.verbose {
+                    for &sub in res.subtests {
+                        sub_dur := format_duration(sub.duration_ns);
+                        printf("        {}PASS{}  {} {}({}){}\n", c_green, c_reset, sub.name, c_dim, sub_dur, c_reset);
+                    }
+                }
+            }
+
+            case .Skipped {
+                if !str.empty(res.skip_reason) {
+                    printf("  {}SKIP{}  {} {}({}){}\n", c_yellow, c_reset, res.name, c_dim, res.skip_reason, c_reset);
+                } else {
+                    printf("  {}SKIP{}  {}\n", c_yellow, c_reset, res.name);
+                }
+            }
+
+            case .Failed {
+                printf("  {}FAIL{}  {} {}({}){}\n", c_red, c_reset, res.name, c_dim, dur, c_reset);
+
+                for &f in res.failures {
+                    print_failure(f, "        ", c_red, c_dim, c_reset);
+                }
+
+                for &sub in res.subtests {
+                    if sub.passed {
+                        if opts.verbose {
+                            sub_dur := format_duration(sub.duration_ns);
+                            printf("        {}PASS{}  {} {}({}){}\n", c_green, c_reset, sub.name, c_dim, sub_dur, c_reset);
+                        }
+                        continue;
+                    }
+
+                    sub_dur := format_duration(sub.duration_ns);
+                    printf("        {}FAIL{}  {} {}({}){}\n", c_red, c_reset, sub.name, c_dim, sub_dur, c_reset);
+                    for &f in sub.failures {
+                        print_failure(f, "              ", c_red, c_dim, c_reset);
+                    }
+                }
+
+                if res.leaked_allocs > 0 {
+                    printf("        {}LEAK{}  {} byte(s) in {} unfreed allocation(s)\n",
+                        c_red, c_reset, res.leaked_bytes, res.leaked_allocs);
+                }
+            }
+        }
+    }
+
+    total_dur := format_duration(summary.duration_ns);
+    printf("\nSummary: {}{} passed{}, {}{} failed{}, {}{} skipped{} ({})\n",
+        c_green, summary.passed, c_reset,
+        c_red if summary.failed > 0 else c_dim, summary.failed, c_reset,
+        c_yellow if summary.skipped > 0 else c_dim, summary.skipped, c_reset,
+        total_dur,
+    );
+}
+
+#local
+print_failure :: (f: &Failure, indent: str, c_red: str, c_dim: str, c_reset: str) {
+    if !str.empty(f.loc.file) {
+        printf("{}{}at {}:{}:{}{}\n", indent, c_dim, f.loc.file, f.loc.line, f.loc.column, c_reset);
+    }
+    printf("{}{}{}{}\n", indent, c_red, f.message, c_reset);
+    if f.has_diff {
+        printf("{}expected: {}\n", indent, f.expected);
+        printf("{}actual:   {}\n", indent, f.actual);
+    }
+}
+
+#local
+report_tap :: (summary: &Run_Summary) {
+    printf("TAP version 14\n");
+    printf("1..{}\n", summary.total);
+
+    for &res, idx in summary.results {
+        num := idx + 1;
+        switch res.status {
+            case .Passed {
+                printf("ok {} - {}\n", num, res.name);
+            }
+            case .Skipped {
+                if !str.empty(res.skip_reason) {
+                    printf("ok {} - {} # SKIP {}\n", num, res.name, res.skip_reason);
+                } else {
+                    printf("ok {} - {} # SKIP\n", num, res.name);
+                }
+            }
+            case .Failed {
+                printf("not ok {} - {}\n", num, res.name);
+                if res.failures.count > 0 {
+                    f := &res.failures[0];
+                    printf("  ---\n");
+                    printf("  message: \"{}\"\n", f.message);
+                    if !str.empty(f.loc.file) {
+                        printf("  at: \"{}:{}:{}\"\n", f.loc.file, f.loc.line, f.loc.column);
+                    }
+                    printf("  ...\n");
+                }
+            }
+        }
+    }
+}
+
+#local
+print_json_escaped :: (s: str) {
+    printf("\"");
+    for ch, idx in s {
+        switch ch {
+            case '"'  do printf("\\\"");
+            case '\\' do printf("\\\\");
+            case '\n' do printf("\\n");
+            case '\r' do printf("\\r");
+            case '\t' do printf("\\t");
+            case _    do printf("{}", s[idx .. idx + 1]);
+        }
+    }
+    printf("\"");
+}
+
+#local
+report_json :: (summary: &Run_Summary) {
+    printf("{\"total\":{},\"passed\":{},\"failed\":{},\"skipped\":{},\"duration_ns\":{},\"results\":[",
+        summary.total, summary.passed, summary.failed, summary.skipped, summary.duration_ns);
+
+    for &res, idx in summary.results {
+        if idx > 0 do printf(",");
+        status_str := switch res.status {
+            case .Passed  => "passed";
+            case .Failed  => "failed";
+            case .Skipped => "skipped";
+        };
+        printf("{\"name\":");
+        print_json_escaped(res.name);
+        printf(",\"status\":\"{}\",\"duration_ns\":{},\"failures\":[", status_str, res.duration_ns);
+
+        first_failure := true;
+        for &f in res.failures {
+            if !first_failure do printf(",");
+            first_failure = false;
+            printf("{\"message\":");
+            print_json_escaped(f.message);
+            printf(",\"file\":");
+            print_json_escaped(f.loc.file);
+            printf(",\"line\":{}}", f.loc.line);
+        }
+        for &sub in res.subtests {
+            for &f in sub.failures {
+                if !first_failure do printf(",");
+                first_failure = false;
+                printf("{\"subtest\":");
+                print_json_escaped(sub.name);
+                printf(",\"message\":");
+                print_json_escaped(f.message);
+                printf(",\"file\":");
+                print_json_escaped(f.loc.file);
+                printf(",\"line\":{}}", f.loc.line);
+            }
+        }
+
+        printf("]}");
+    }
+
+    printf("]}\n");
+}

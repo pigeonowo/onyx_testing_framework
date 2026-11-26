@@ -1,0 +1,146 @@
+package test
+
+use core
+use core.math
+
+/// Expects `cond` to be true. Returns `true` if the assertion passed.
+T.expect_true :: (t: &T, cond: bool, msg := "expected condition to be true", site := #callsite) -> bool {
+    if !cond {
+        t->record_failure(msg, expected = "true", actual = "false", has_diff = true, site = site);
+        return false;
+    }
+    return true;
+}
+
+/// Expects `cond` to be false. Returns `true` if the assertion passed.
+T.expect_false :: (t: &T, cond: bool, msg := "expected condition to be false", site := #callsite) -> bool {
+    if cond {
+        t->record_failure(msg, expected = "false", actual = "true", has_diff = true, site = site);
+        return false;
+    }
+    return true;
+}
+
+/// Expects `actual == expected`. Returns `true` if the assertion passed.
+T.expect_eq :: (t: &T, actual: $V, expected: V, msg := "values are not equal", site := #callsite) -> bool {
+    if !(actual == expected) {
+        exp_str := core.tprintf("{}", expected);
+        act_str := core.tprintf("{}", actual);
+        t->record_failure(msg, expected = exp_str, actual = act_str, has_diff = true, site = site);
+        return false;
+    }
+    return true;
+}
+
+/// Expects `actual != unexpected`. Returns `true` if the assertion passed.
+T.expect_ne :: (t: &T, actual: $V, unexpected: V, msg := "values should not be equal", site := #callsite) -> bool {
+    if actual == unexpected {
+        exp_str := core.tprintf("not {}", unexpected);
+        act_str := core.tprintf("{}", actual);
+        t->record_failure(msg, expected = exp_str, actual = act_str, has_diff = true, site = site);
+        return false;
+    }
+    return true;
+}
+
+/// Expects `|actual - expected| <= epsilon`. Returns `true` if the assertion passed.
+T.expect_approx :: (
+    t: &T,
+    actual: f64,
+    expected: f64,
+    epsilon: f64 = 0.000001,
+    msg := "values are not approximately equal",
+    site := #callsite,
+) -> bool {
+    diff := math.abs(actual - expected);
+    if diff > epsilon {
+        exp_str := core.tprintf("{} (+/- {})", expected, epsilon);
+        act_str := core.tprintf("{}", actual);
+        t->record_failure(msg, expected = exp_str, actual = act_str, has_diff = true, site = site);
+        return false;
+    }
+    return true;
+}
+
+/// Expects two slices to have the same length and equal elements.
+T.expect_slice_eq :: (t: &T, actual: [] $V, expected: [] V, msg := "slices are not equal", site := #callsite) -> bool {
+    equal := actual.count == expected.count;
+    if equal {
+        for i in 0 .. actual.count {
+            if !(actual[i] == expected[i]) {
+                equal = false;
+                break;
+            }
+        }
+    }
+
+    if !equal {
+        exp_str := core.tprintf("{}", expected);
+        act_str := core.tprintf("{}", actual);
+        t->record_failure(msg, expected = exp_str, actual = act_str, has_diff = true, site = site);
+        return false;
+    }
+    return true;
+}
+
+/// Expects `haystack` to contain the substring `needle`.
+T.expect_contains :: (t: &T, haystack: str, needle: str, msg := "substring not found", site := #callsite) -> bool {
+    if !str.contains(haystack, needle) {
+        exp_str := core.tprintf("string containing \"{}\"", needle);
+        act_str := core.tprintf("\"{}\"", haystack);
+        t->record_failure(msg, expected = exp_str, actual = act_str, has_diff = true, site = site);
+        return false;
+    }
+    return true;
+}
+
+/// Expects an Optional to hold `.Some`.
+T.expect_some :: (t: &T, opt: ? $V, msg := "expected Optional.Some, got .None", site := #callsite) -> bool {
+    switch opt {
+        case .Some do return true;
+        case .None {
+            t->record_failure(msg, expected = "Some(...)", actual = "None", has_diff = true, site = site);
+            return false;
+        }
+    }
+    return false;
+}
+
+/// Expects an Optional to be `.None`.
+T.expect_none :: (t: &T, opt: ? $V, msg := "expected Optional.None, got .Some", site := #callsite) -> bool {
+    switch opt {
+        case .None do return true;
+        case .Some as val {
+            act_str := core.tprintf("Some({})", val);
+            t->record_failure(msg, expected = "None", actual = act_str, has_diff = true, site = site);
+            return false;
+        }
+    }
+    return false;
+}
+
+/// Expects a Result to be `.Ok`.
+T.expect_ok :: (t: &T, res: core.Result($V, $E), msg := "expected Result.Ok, got .Err", site := #callsite) -> bool {
+    switch res {
+        case .Ok do return true;
+        case .Err as err {
+            act_str := core.tprintf("Err({})", err);
+            t->record_failure(msg, expected = "Ok(...)", actual = act_str, has_diff = true, site = site);
+            return false;
+        }
+    }
+    return false;
+}
+
+/// Expects a Result to be `.Err`.
+T.expect_err :: (t: &T, res: core.Result($V, $E), msg := "expected Result.Err, got .Ok", site := #callsite) -> bool {
+    switch res {
+        case .Err do return true;
+        case .Ok as val {
+            act_str := core.tprintf("Ok({})", val);
+            t->record_failure(msg, expected = "Err(...)", actual = act_str, has_diff = true, site = site);
+            return false;
+        }
+    }
+    return false;
+}

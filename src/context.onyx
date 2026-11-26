@@ -1,0 +1,116 @@
+package test
+
+use core
+use core.time
+
+/// A single failed assertion recorded during a test or subtest.
+Failure :: struct {
+    message: str;
+    expected: str;
+    actual: str;
+    has_diff: bool;
+    loc: CallSite;
+}
+
+/// Outcome of a single subtest created via `t->run(...)`.
+Subtest_Result :: struct {
+    name: str;
+    passed: bool;
+    duration_ns: i64;
+    failures: [..] Failure;
+}
+
+/// Per-test context passed to every test procedure.
+T :: struct {
+    name: str;
+    passed: bool;
+    failures: [..] Failure;
+    subtests: [..] Subtest_Result;
+
+    // Allocator owned by the test runner so recording failures/subtests
+    // does not interfere with per-test leak detection.
+    runner_allocator: Allocator;
+}
+
+#package
+T.init :: (t: &T, name: str, allocator: Allocator) {
+    t.name = name;
+    t.passed = true;
+    t.runner_allocator = allocator;
+    t.failures = make([..] Failure, allocator);
+    t.subtests = make([..] Subtest_Result, allocator);
+}
+
+#package
+T.record_failure :: (
+    t: &T,
+    message: str,
+    expected := "",
+    actual := "",
+    has_diff := false,
+    site := #callsite,
+) {
+    t.passed = false;
+    t.failures << .{
+        message = str.copy(message, t.runner_allocator),
+        expected = str.copy(expected, t.runner_allocator),
+        actual = str.copy(actual, t.runner_allocator),
+        has_diff = has_diff,
+        loc = site,
+    };
+}
+
+/// Unconditionally fails the current test with a message.
+T.fail :: (t: &T, message := "explicit failure", site := #callsite) {
+    t->record_failure(message, site = site);
+}
+
+/// Runs a named subtest, useful for grouped cases.
+T.run :: (t: &T, name: str, body: (&T) -> void) {
+    sub: T;
+    sub->init(name, t.runner_allocator);
+
+    start := time.Mono.now();
+    body(&sub);
+    elapsed := (time.Mono.now() - start)->as_ns();
+
+    t->finish_subtest(name, &sub, elapsed);
+}
+
+/// Runs a named subtest with a data payload, ideal for table-driven tests.
+T.run_with :: (t: &T, name: str, data: $D, body: (&T, D) -> void) {
+    sub: T;
+    sub->init(name, t.runner_allocator);
+
+    start := time.Mono.now();
+    body(&sub, data);
+    elapsed := (time.Mono.now() - start)->as_ns();
+
+    t->finish_subtest(name, &sub, elapsed);
+}
+
+#local
+T.finish_subtest :: (t: &T, name: str, sub: &T, elapsed: i64) {
+    if !sub.passed {
+        t.passed = false;
+    }
+
+    t.subtests << .{
+        name = str.copy(name, t.runner_allocator),
+        passed = sub.passed,
+        duration_ns = elapsed,
+        failures = sub.failures,
+    };
+
+    // Flatten nested subtests with a qualified name so nothing is lost.
+    for nested in sub.subtests {
+        qualified := core.tprintf("{} / {}", name, nested.name) |> str.copy(t.runner_allocator);
+        t.subtests << .{
+            name = qualified,
+            passed = nested.passed,
+            duration_ns = nested.duration_ns,
+            failures = nested.failures,
+        };
+    }
+    delete(&sub.subtests);
+}

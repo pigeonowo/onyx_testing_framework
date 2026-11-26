@@ -1,0 +1,20 @@
+package main
+
+#load "../module"
+
+use core
+use test
+
+@test.it.{"addition works"}
+(t: &test.T) {
+    t->expect_eq(1 + 1, 2)
+}
+
+@test.it.{"strings match"}
+(t: &test.T) {
+    t->expect_contains("onyx test framework", "test")
+}
+
+main :: () {
+    test.run()
+}

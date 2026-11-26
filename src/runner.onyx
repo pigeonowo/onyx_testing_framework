@@ -1,0 +1,435 @@
+package test
+
+use core {package, printf, Slice}
+use core.os
+use core.time
+use core.alloc
+use core.alloc.gc
+use runtime
+
+/// Configuration options for `test.run()`.
+Run_Options :: struct {
+    /// Restrict execution to specific packages. Empty runs all discovered tests.
+    packages: [] package_id = .[];
+
+    /// Only run tests whose name contains this substring (case-sensitive).
+    filter: str = "";
+
+    /// Only run tests tagged with `@test.tag.{name}`.
+    tag: str = "";
+
+    /// Print passing subtests and extra details.
+    verbose: bool = false;
+
+    /// Stop after the first failing test.
+    fail_fast: bool = false;
+
+    /// Wrap each test in a tracking allocator and fail on unfreed heap allocations.
+    leak_check: bool = false;
+
+    /// Disable ANSI color codes in `Pretty` output.
+    no_color: bool = false;
+
+    /// Output format (`Pretty`, `Tap`, or `Json`).
+    format: Report_Format = .Pretty;
+
+    /// Exit with code 1 if any test fails.
+    exit_on_fail: bool = true;
+
+    /// Automatically parse CLI flags passed after `--` (e.g. `onyx run test.onyx -- --filter math`).
+    parse_cli_args: bool = true;
+}
+
+/// Discovers and runs all `@test.it`-tagged tests.
+/// Returns `true` if all tests passed, `false` otherwise.
+run :: (opts := Run_Options.{}) -> bool {
+    effective := opts;
+
+    if effective.parse_cli_args {
+        if !apply_cli_args(&effective) {
+            return true;
+        }
+    }
+
+    runner_alloc := context.allocator;
+    cases := gather_tests(effective.packages, runner_alloc);
+    defer delete(&cases);
+
+    // Determine whether any test is marked `@test.only`.
+    has_only := false;
+    for &c in cases {
+        if c.is_only {
+            has_only = true;
+            break;
+        }
+    }
+
+    // Filter tests according to `@test.only`, `--filter`, and `--tag`.
+    selected := make([..] Discovered_Test, runner_alloc);
+    defer delete(&selected);
+
+    for c in cases {
+        if has_only && !c.is_only do continue;
+
+        if !str.empty(effective.filter) && !str.contains(c.name, effective.filter) {
+            continue;
+        }
+
+        if !str.empty(effective.tag) && !has_tag(c.tags, effective.tag) {
+            continue;
+        }
+
+        selected << c;
+    }
+
+    // Collect lifecycle hooks.
+    before_all_hooks  := gather_hooks(before_all, runner_alloc);
+    after_all_hooks   := gather_hooks(after_all, runner_alloc);
+    before_each_hooks := gather_hooks(before_each, runner_alloc);
+    after_each_hooks  := gather_hooks(after_each, runner_alloc);
+    defer {
+        delete(&before_all_hooks);
+        delete(&after_all_hooks);
+        delete(&before_each_hooks);
+        delete(&after_each_hooks);
+    }
+
+    // Group selected tests by package_id in discovery order so package-level
+    // before_all / after_all hooks run once per package.
+    pkg_order := make([..] package_id, runner_alloc);
+    defer delete(&pkg_order);
+    for &c in selected {
+        if !Slice.contains(pkg_order, c.pack) {
+            pkg_order << c.pack;
+        }
+    }
+
+    summary: Run_Summary;
+    summary.results = make([..] Test_Result, runner_alloc);
+    defer delete(&summary.results);
+
+    suite_start := time.Mono.now();
+    aborted := false;
+
+    for pkg in pkg_order {
+        if aborted do break;
+
+        // Check if this package has at least one non-skipped test before running before_all/after_all.
+        has_runnable := false;
+        for &c in selected {
+            if c.pack == pkg && !c.is_skipped {
+                has_runnable = true;
+                break;
+            }
+        }
+
+        if has_runnable {
+            run_hooks(before_all_hooks, pkg);
+        }
+
+        for &c in selected {
+            if c.pack != pkg do continue;
+            if aborted do break;
+
+            summary.total += 1;
+
+            if c.is_skipped {
+                summary.skipped += 1;
+                summary.results << .{
+                    name = c.name,
+                    status = .Skipped,
+                    skip_reason = c.skip_reason,
+                };
+                continue;
+            }
+
+            run_hooks(before_each_hooks, pkg);
+
+            res := execute_single_test(c, &effective, runner_alloc);
+
+            run_hooks(after_each_hooks, pkg);
+
+            switch res.status {
+                case .Passed  do summary.passed += 1;
+                case .Failed  do summary.failed += 1;
+                case .Skipped do summary.skipped += 1;
+            }
+
+            summary.results << res;
+
+            if effective.fail_fast && res.status == .Failed {
+                aborted = true;
+            }
+        }
+
+        if has_runnable {
+            run_hooks(after_all_hooks, pkg);
+        }
+    }
+
+    summary.duration_ns = (time.Mono.now() - suite_start)->as_ns();
+
+    report_results(&summary, &effective);
+
+    all_passed := summary.failed == 0;
+    if !all_passed && effective.exit_on_fail {
+        os.exit(1);
+    }
+
+    return all_passed;
+}
+
+//
+// Private implementation
+//
+
+#local
+Test_Proc :: #type (&T) -> void;
+
+#local
+Zero_Arg_Proc :: #type () -> void;
+
+#local
+Hook_Entry :: struct {
+    func: Zero_Arg_Proc;
+    pack: package_id;
+}
+
+#local
+Discovered_Test :: struct {
+    name: str;
+    func: () -> void;
+    type: type_expr;
+    pack: package_id;
+    is_skipped: bool;
+    skip_reason: str;
+    is_only: bool;
+    expect_fail: bool;
+    expect_fail_reason: str;
+    tags: [..] str;
+}
+
+#local
+execute_single_test :: (c: &Discovered_Test, opts: &Run_Options, runner_alloc: Allocator) -> Test_Result {
+    ctx: T;
+    ctx->init(c.name, runner_alloc);
+
+    leaked_bytes: u64 = 0;
+    leaked_allocs: i32 = 0;
+
+    start := time.Mono.now();
+
+    if opts.leak_check {
+        gcs := gc.GCState.make(context.allocator);
+        old_allocator := context.allocator;
+        context.allocator = alloc.as_allocator(&gcs);
+
+        invoke_test_proc(c, &ctx);
+
+        context.allocator = old_allocator;
+
+        l := gcs.first;
+        while l != null {
+            n := l.next;
+            size := *cast(&u32) (cast([&] u8) l - 8);
+            leaked_bytes += cast(u64) size;
+            leaked_allocs += 1;
+            l = n;
+        }
+        gcs->clear();
+
+        if leaked_allocs > 0 {
+            ctx.passed = false;
+        }
+    } else {
+        invoke_test_proc(c, &ctx);
+    }
+
+    elapsed := (time.Mono.now() - start)->as_ns();
+
+    if c.expect_fail {
+        if ctx.passed {
+            msg := "test was marked @test.expect_fail, but it passed" if str.empty(c.expect_fail_reason) else core.tprintf("test was marked @test.expect_fail ({}), but it passed", c.expect_fail_reason);
+            ctx->record_failure(msg);
+        } else {
+            ctx.passed = true;
+            Array.clear(&ctx.failures);
+            Array.clear(&ctx.subtests);
+        }
+    }
+
+    return .{
+        name = c.name,
+        status = .Passed if ctx.passed else .Failed,
+        duration_ns = elapsed,
+        failures = ctx.failures,
+        subtests = ctx.subtests,
+        leaked_bytes = leaked_bytes,
+        leaked_allocs = leaked_allocs,
+    };
+}
+
+#local
+invoke_test_proc :: (c: &Discovered_Test, ctx: &T) {
+    if c.type == Test_Proc {
+        fn := *cast(&Test_Proc) &c.func;
+        fn(ctx);
+    } elseif c.type == Zero_Arg_Proc {
+        fn := *cast(&Zero_Arg_Proc) &c.func;
+        fn();
+    } else {
+        ctx->record_failure(core.tprintf(
+            "invalid test signature '{}': expected (&test.T) -> void or () -> void",
+            c.type,
+        ));
+    }
+}
+
+#local
+find_tag :: (tags: [] any, $TagType: type_expr) -> (found: bool, val: TagType) {
+    for t in tags {
+        if t.type == TagType {
+            return true, *(cast(&TagType) t.data);
+        }
+        if t.type == type_expr && *(cast(&type_expr) t.data) == TagType {
+            return true, TagType.{};
+        }
+    }
+    return false, .{};
+}
+
+#local
+has_tag :: (tags: [] str, target: str) -> bool {
+    for t in tags {
+        if t == target do return true;
+    }
+    return false;
+}
+
+#local
+gather_tests :: (packages: [] package_id, allocator: Allocator) -> [..] Discovered_Test {
+    results := make([..] Discovered_Test, allocator);
+    unnamed_counter := 0;
+
+    for proc in runtime.info.tagged_procedures {
+        if packages.count > 0 && !Slice.contains(packages, proc.pack) do continue;
+
+        is_test, test_meta := find_tag(proc.tags, it);
+        if !is_test do continue;
+
+        name := test_meta.name;
+        if str.empty(name) {
+            unnamed_counter += 1;
+            name = core.tprintf("Unnamed test #{}", unnamed_counter) |> str.copy(allocator);
+        }
+
+        is_skipped, skip_meta := find_tag(proc.tags, skip);
+        is_only, _            := find_tag(proc.tags, only);
+        is_xfail, xfail_meta  := find_tag(proc.tags, expect_fail);
+
+        labels := make([..] str, allocator);
+        for t in proc.tags {
+            if t.type == tag {
+                lbl := *(cast(&tag) t.data);
+                labels << lbl.name;
+            }
+        }
+
+        results << .{
+            name = name,
+            func = proc.func,
+            type = proc.type,
+            pack = proc.pack,
+            is_skipped = is_skipped,
+            skip_reason = skip_meta.reason,
+            is_only = is_only,
+            expect_fail = is_xfail,
+            expect_fail_reason = xfail_meta.reason,
+            tags = labels,
+        };
+    }
+
+    return results;
+}
+
+#local
+gather_hooks :: ($HookTag: type_expr, allocator: Allocator) -> [..] Hook_Entry {
+    hooks := make([..] Hook_Entry, allocator);
+    for proc in runtime.info.tagged_procedures {
+        found, _ := find_tag(proc.tags, HookTag);
+        if !found do continue;
+
+        if proc.type == Zero_Arg_Proc {
+            hooks << .{
+                func = *cast(&Zero_Arg_Proc) &proc.func,
+                pack = proc.pack,
+            };
+        }
+    }
+    return hooks;
+}
+
+#local
+run_hooks :: (hooks: [] Hook_Entry, pkg: package_id) {
+    for h in hooks {
+        if h.pack == pkg {
+            h.func();
+        }
+    }
+}
+
+#local
+apply_cli_args :: (opts: &Run_Options) -> bool {
+    args := os.args(context.temp_allocator);
+    if args.count == 0 do return true;
+
+    i := 0;
+    while i < args.count {
+        arg := args[i];
+
+        if arg == "--help" || arg == "-h" {
+            print_cli_help();
+            return false;
+        } elseif arg == "--verbose" || arg == "-v" {
+            opts.verbose = true;
+        } elseif arg == "--fail-fast" {
+            opts.fail_fast = true;
+        } elseif arg == "--leak-check" {
+            opts.leak_check = true;
+        } elseif arg == "--no-color" {
+            opts.no_color = true;
+        } elseif (arg == "--filter" || arg == "-f") && i + 1 < args.count {
+            i += 1;
+            opts.filter = args[i];
+        } elseif (arg == "--tag" || arg == "-t") && i + 1 < args.count {
+            i += 1;
+            opts.tag = args[i];
+        } elseif arg == "--format" && i + 1 < args.count {
+            i += 1;
+            fmt := args[i];
+            if fmt == "pretty"    do opts.format = .Pretty;
+            elseif fmt == "tap"   do opts.format = .Tap;
+            elseif fmt == "json"  do opts.format = .Json;
+        }
+
+        i += 1;
+    }
+
+    return true;
+}
+
+#local
+print_cli_help :: () {
+    printf("Onyx Test Runner\n\n");
+    printf("Usage:\n");
+    printf("  onyx run tests/my_test.onyx -- [flags]\n\n");
+    printf("Flags:\n");
+    printf("  -f, --filter <substr>       Only run tests whose name contains <substr>\n");
+    printf("  -t, --tag <label>           Only run tests tagged with @test.tag.{<label>}\n");
+    printf("  -v, --verbose               Show passing subtests and extra output\n");
+    printf("      --fail-fast             Stop after the first failing test\n");
+    printf("      --leak-check            Fail tests that leak heap allocations\n");
+    printf("      --no-color              Disable ANSI colors\n");
+    printf("      --format <pretty|tap|json>  Choose output format (default: pretty)\n");
+    printf("  -h, --help                  Show this help message\n");
+}

@@ -1,0 +1,7 @@
+package test
+
+#load "./src/tags.onyx"
+#load "./src/context.onyx"
+#load "./src/assertions.onyx"
+#load "./src/reporter.onyx"
+#load "./src/runner.onyx"

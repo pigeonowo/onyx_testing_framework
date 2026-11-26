@@ -1,0 +1,112 @@
+package main
+
+#load "../module"
+
+use core
+use core.conv
+use test
+
+#local before_all_count := 0
+#local before_each_count := 0
+#local after_each_count := 0
+
+@test.before_all
+setup_suite :: () {
+    before_all_count += 1
+}
+
+@test.before_each
+setup_each :: () {
+    before_each_count += 1
+}
+
+@test.after_each
+teardown_each :: () {
+    after_each_count += 1
+}
+
+@test.it.{"boolean and equality assertions"}
+@test.tag.{"core"}
+(t: &test.T) {
+    t->expect_true(true)
+    t->expect_false(false)
+    t->expect_eq(2 + 2, 4)
+    t->expect_ne(2 + 2, 5)
+    t->expect_eq("onyx", "onyx")
+    t->expect_approx(0.1 + 0.2, 0.3, epsilon = 1e-9)
+}
+
+@test.it.{"slice and string assertions"}
+@test.tag.{"core"}
+(t: &test.T) {
+    a := i32.[1, 2, 3]
+    b := i32.[1, 2, 3]
+    t->expect_slice_eq(a, b)
+    t->expect_contains("hello onyx world", "onyx")
+}
+
+@test.it.{"optional and result assertions"}
+@test.tag.{"core"}
+(t: &test.T) {
+    some_val: ? i32 = 42
+    none_val: ? i32 = .None
+    t->expect_some(some_val)
+    t->expect_none(none_val)
+
+    ok_res: core.Result(i32, str) = .{ Ok = 7 }
+    err_res: core.Result(i32, str) = .{ Err = "boom" }
+    t->expect_ok(ok_res)
+    t->expect_err(err_res)
+}
+
+@test.it.{"subtests for table-driven cases"}
+@test.tag.{"subtests"}
+(t: &test.T) {
+    Case :: struct { a, b, expected: i32 }
+    cases := Case.[
+        .{ 10, 2, 5 },
+        .{  9, 3, 3 },
+        .{  0, 5, 0 },
+    ]
+
+    for c in cases {
+        t->run_with(core.tprintf("{} / {}", c.a, c.b), c, (t, c) => {
+            t->expect_eq(c.a / c.b, c.expected)
+        })
+    }
+}
+
+@test.it.{"lifecycle hooks run as expected"}
+@test.tag.{"hooks"}
+(t: &test.T) {
+    t->expect_eq(before_all_count, 1)
+    t->expect_true(before_each_count >= 1)
+    t->expect_eq(before_each_count - after_each_count, 1)
+}
+
+@test.it.{"heap allocation cleaned up cleanly"}
+@test.tag.{"memory"}
+(t: &test.T) {
+    arr := make([..] i32)
+    defer delete(&arr)
+
+    arr << 10
+    arr << 20
+    t->expect_eq(arr.count, 2)
+}
+
+@test.it.{"expected failure passes when assertion fails"}
+@test.expect_fail.{"intentional failure test"}
+(t: &test.T) {
+    t->expect_eq(1, 2)
+}
+
+@test.it.{"skipped test is not executed"}
+@test.skip.{"demonstrating @test.skip"}
+(t: &test.T) {
+    t->fail("this should never run")
+}
+
+main :: () {
+    test.run()
+}

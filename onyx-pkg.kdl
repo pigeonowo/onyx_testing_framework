@@ -1,0 +1,13 @@
+package {
+    name "onyx_test" 
+    author "" 
+    url "" 
+    description "A decorator-driven test framework for Onyx" 
+    version "0.1.0" 
+}
+
+config {
+    dependency_source_path "./lib" 
+    dependency_binary_path "./bin" 
+}
+

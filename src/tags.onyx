@@ -1,0 +1,55 @@
+package test
+
+/// Marks a procedure as a test case.
+///
+/// Usage:
+///     @test.it.{"addition works"}
+///     (t: &test.T) {
+///         t->expect_eq(1 + 1, 2)
+///     }
+///
+/// Or without a name:
+///     @test.it
+///     (t: &test.T) { ... }
+it :: struct {
+    name: str = "";
+}
+
+/// Alias for `it` if you prefer `@test.Case.{"..."}`.
+Case :: it
+
+/// Marks a test as skipped with an optional reason.
+///
+/// Usage: `@test.skip` or `@test.skip.{"not implemented yet"}`
+skip :: struct {
+    reason: str = "";
+}
+
+/// When present on one or more tests, only tests tagged with `@test.only` are executed.
+only :: struct {}
+
+/// Attaches a filterable label to a test (may be applied multiple times).
+///
+/// Usage: `@test.tag.{"slow"}`
+tag :: struct {
+    name: str;
+}
+
+/// Marks a test as expected to fail. Fails the run if the test unexpectedly passes.
+///
+/// Usage: `@test.expect_fail` or `@test.expect_fail.{"known bug #42"}`
+expect_fail :: struct {
+    reason: str = "";
+}
+
+/// Runs once before any test in the same package.
+before_all :: struct {}
+
+/// Runs once after all tests in the same package.
+after_all :: struct {}
+
+/// Runs before each non-skipped test in the same package.
+before_each :: struct {}
+
+/// Runs after each non-skipped test in the same package.
+after_each :: struct {}
